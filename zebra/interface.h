@@ -226,7 +226,25 @@ struct zebra_if {
 
 	/* The description of the interface */
 	char *desc;
+
+	/* Interface-level ARP/ND neighbor to connected host-route policy. */
+	bool arp_rd_enable;
+	uint8_t arp_rd_distance;
+	route_tag_t arp_rd_tag;
+
+	bool nd_rd_enable;
+	uint8_t nd_rd_distance;
+	route_tag_t nd_rd_tag;
+
+	/* Installed host-route indices (v4 /32 and v6 /128). */
+	struct route_table *arp_rd_hosts;
+	struct route_table *nd_rd_hosts;
 };
+
+#define ZEBRA_IF_RDE_FAMILY_IPV4 (1 << 0)
+#define ZEBRA_IF_RDE_FAMILY_IPV6 (1 << 1)
+#define ZEBRA_IF_RDE_FAMILY_BOTH                                              \
+	(ZEBRA_IF_RDE_FAMILY_IPV4 | ZEBRA_IF_RDE_FAMILY_IPV6)
 
 DECLARE_HOOK(zebra_if_extra_info, (struct vty * vty, struct interface *ifp),
 	     (vty, ifp));
@@ -287,6 +305,10 @@ extern void if_nbr_ipv6ll_to_ipv4ll_neigh_update(struct interface *ifp,
 						 struct in6_addr *address,
 						 int add);
 extern void if_nbr_ipv6ll_to_ipv4ll_neigh_del_all(struct interface *ifp);
+extern void zebra_if_route_direct_neigh_update(struct interface *ifp,
+					       struct ipaddr *ip, bool is_add);
+extern void zebra_if_route_direct_purge(struct interface *ifp, int family_mask);
+extern void zebra_if_route_direct_replay(struct interface *ifp, int family);
 extern void if_delete_update(struct interface **ifp);
 extern void if_add_update(struct interface *ifp);
 extern void if_up(struct interface *ifp, bool install_connected);

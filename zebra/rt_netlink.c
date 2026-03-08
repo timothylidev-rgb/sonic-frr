@@ -3958,6 +3958,16 @@ static int netlink_ipneigh_change(struct nlmsghdr *h, int len, ns_id_t ns_id)
 	if (h->nlmsg_type == RTM_NEWNEIGH && !(ndm->ndm_state & NUD_VALID))
 		netlink_handle_5549(ndm, zif, ifp, &ip, true);
 
+	/*
+	 * Generic L3 interface neighbor processing (ARP/ND to connected host
+	 * routes). Do this before any VxLAN-specific handling so replay and
+	 * runtime notifications are consistently converted whenever the feature
+	 * is enabled on an interface.
+	 */
+	zebra_if_route_direct_neigh_update(
+		ifp, &ip,
+		(h->nlmsg_type == RTM_NEWNEIGH) && (ndm->ndm_state & NUD_VALID));
+
 	/* we send link layer information to client:
 	 * - nlmsg_type = RTM_DELNEIGH|NEWNEIGH|GETNEIGH
 	 * - struct ipaddr ( for DEL and GET)

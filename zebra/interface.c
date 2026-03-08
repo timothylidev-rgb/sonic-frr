@@ -162,6 +162,14 @@ static int if_zebra_new_hook(struct interface *ifp)
 	rtadv_if_init(zebra_if);
 
 	memset(&zebra_if->neigh_mac[0], 0, 6);
+	zebra_if->arp_rd_enable = false;
+	zebra_if->arp_rd_distance = 1;
+	zebra_if->arp_rd_tag = 0;
+	zebra_if->nd_rd_enable = false;
+	zebra_if->nd_rd_distance = 1;
+	zebra_if->nd_rd_tag = 0;
+	zebra_if->arp_rd_hosts = route_table_init();
+	zebra_if->nd_rd_hosts = route_table_init();
 
 	/* Initialize installed address chains tree. */
 	zebra_if->ipv4_subnets =
@@ -227,6 +235,10 @@ static int if_zebra_delete_hook(struct interface *ifp)
 		/* Free installed address chains tree. */
 		if (zebra_if->ipv4_subnets)
 			route_table_finish(zebra_if->ipv4_subnets);
+		if (zebra_if->arp_rd_hosts)
+			route_table_finish(zebra_if->arp_rd_hosts);
+		if (zebra_if->nd_rd_hosts)
+			route_table_finish(zebra_if->nd_rd_hosts);
 
 		rtadv_if_fini(zebra_if);
 
@@ -782,6 +794,7 @@ void if_delete_update(struct interface **pifp)
 
 	/* Mark interface as inactive */
 	UNSET_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE);
+	zebra_if_route_direct_purge(ifp, ZEBRA_IF_RDE_FAMILY_BOTH);
 
 	if (IS_ZEBRA_DEBUG_KERNEL)
 		zlog_debug("interface %s vrf %s(%u) index %d is now inactive.",
@@ -842,6 +855,7 @@ void if_handle_vrf_change(struct interface *ifp, vrf_id_t vrf_id)
 
 	/* Uninstall connected routes. */
 	if_uninstall_connected(ifp);
+	zebra_if_route_direct_purge(ifp, ZEBRA_IF_RDE_FAMILY_BOTH);
 
 	/* Delete any IPv4 neighbors created to implement RFC 5549 */
 	if_nbr_ipv6ll_to_ipv4ll_neigh_del_all(ifp);
@@ -968,6 +982,332 @@ static void if_down_del_nbr_connected(struct interface *ifp)
 	}
 }
 
+static void zebra_if_rd_prefix_del(void *arg)
+{
+	struct prefix *p = arg;
+
+	if (p)
+		prefix_free(&p);
+}
+
+static bool zebra_if_rd_ipaddr_to_prefix(const struct ipaddr *ip, struct prefix *p)
+{
+	memset(p, 0, sizeof(*p));
+
+	if (IS_IPADDR_V4(ip)) {
+		p->family = AF_INET;
+		p->u.prefix4 = ip->ip._v4_addr;
+		p->prefixlen = IPV4_MAX_BITLEN;
+		return true;
+	}
+
+	if (IS_IPADDR_V6(ip)) {
+		p->family = AF_INET6;
+		p->u.prefix6 = ip->ip._v6_addr;
+		p->prefixlen = IPV6_MAX_BITLEN;
+		return true;
+	}
+
+	return false;
+}
+
+static struct route_table *zebra_if_rd_table(struct zebra_if *zif, int family)
+{
+	if (family == AF_INET)
+		return zif->arp_rd_hosts;
+	if (family == AF_INET6)
+		return zif->nd_rd_hosts;
+	return NULL;
+}
+
+static bool zebra_if_rd_enabled(struct zebra_if *zif, int family)
+{
+	if (family == AF_INET)
+		return zif->arp_rd_enable;
+	if (family == AF_INET6)
+		return zif->nd_rd_enable;
+	return false;
+}
+
+static uint8_t zebra_if_rd_distance(struct zebra_if *zif, int family)
+{
+	return (family == AF_INET) ? zif->arp_rd_distance : zif->nd_rd_distance;
+}
+
+static route_tag_t zebra_if_rd_tag(struct zebra_if *zif, int family)
+{
+	return (family == AF_INET) ? zif->arp_rd_tag : zif->nd_rd_tag;
+}
+
+static bool zebra_if_rd_host_is_known(struct zebra_if *zif, int family,
+				      struct prefix *p)
+{
+	struct route_table *table = zebra_if_rd_table(zif, family);
+	struct route_node *rn;
+	bool known;
+
+	if (!table)
+		return false;
+
+	rn = route_node_lookup(table, p);
+	if (!rn)
+		return false;
+
+	known = (rn->info != NULL);
+	route_unlock_node(rn);
+	return known;
+}
+
+static void zebra_if_rd_host_mark(struct zebra_if *zif, int family, struct prefix *p)
+{
+	struct route_table *table = zebra_if_rd_table(zif, family);
+	struct route_node *rn;
+
+	if (!table)
+		return;
+
+	rn = route_node_get(table, p);
+	if (!rn->info) {
+		rn->info = zif;
+		route_lock_node(rn);
+	}
+	route_unlock_node(rn);
+}
+
+static void zebra_if_rd_host_unmark(struct zebra_if *zif, int family, struct prefix *p)
+{
+	struct route_table *table = zebra_if_rd_table(zif, family);
+	struct route_node *rn;
+
+	if (!table)
+		return;
+
+	rn = route_node_lookup(table, p);
+	if (!rn)
+		return;
+
+	route_unlock_node(rn);
+	if (rn->info) {
+		rn->info = NULL;
+		route_unlock_node(rn);
+	}
+}
+
+static void zebra_if_rd_route_install(struct interface *ifp, struct prefix *p)
+{
+	struct zebra_if *zif = ifp->info;
+	afi_t afi;
+	struct nexthop nh = {
+		.type = NEXTHOP_TYPE_IFINDEX,
+		.ifindex = ifp->ifindex,
+		.vrf_id = ifp->vrf->vrf_id,
+	};
+	uint8_t distance;
+	route_tag_t tag;
+
+	if (!zif || !if_is_operative(ifp))
+		return;
+
+	afi = family2afi(p->family);
+	if (afi != AFI_IP && afi != AFI_IP6)
+		return;
+
+	distance = zebra_if_rd_distance(zif, p->family);
+	tag = zebra_if_rd_tag(zif, p->family);
+
+	rib_add(afi, SAFI_UNICAST, ifp->vrf->vrf_id, ZEBRA_ROUTE_CONNECT, 0, 0, p,
+		NULL, &nh, 0, RT_TABLE_MAIN, ifp->metric, 0, distance, tag,
+		false);
+}
+
+static void zebra_if_rd_route_uninstall(struct interface *ifp, struct prefix *p)
+{
+	afi_t afi;
+	struct nexthop nh = {
+		.type = NEXTHOP_TYPE_IFINDEX,
+		.ifindex = ifp->ifindex,
+		.vrf_id = ifp->vrf->vrf_id,
+	};
+
+	afi = family2afi(p->family);
+	if (afi != AFI_IP && afi != AFI_IP6)
+		return;
+
+	rib_delete(afi, SAFI_UNICAST, ifp->vrf->vrf_id, ZEBRA_ROUTE_CONNECT, 0, 0,
+		   p, NULL, &nh, 0, RT_TABLE_MAIN, 0, 0, false);
+}
+
+static void zebra_if_rd_collect_prefixes(struct route_table *table, struct list *out)
+{
+	struct route_node *rn;
+
+	if (!table)
+		return;
+
+	for (rn = route_top(table); rn; rn = route_next(rn)) {
+		struct prefix *p;
+
+		if (!rn->info)
+			continue;
+
+		p = prefix_new();
+		prefix_copy(p, &rn->p);
+		listnode_add(out, p);
+	}
+}
+
+static void zebra_if_rd_reapply(struct interface *ifp, int family)
+{
+	struct zebra_if *zif = ifp->info;
+	struct route_table *table;
+	struct list *prefixes;
+	struct listnode *node;
+	struct prefix *p;
+
+	if (!zif)
+		return;
+
+	table = zebra_if_rd_table(zif, family);
+	if (!table)
+		return;
+
+	prefixes = list_new();
+	prefixes->del = zebra_if_rd_prefix_del;
+	zebra_if_rd_collect_prefixes(table, prefixes);
+
+	for (ALL_LIST_ELEMENTS_RO(prefixes, node, p)) {
+		zebra_if_rd_route_uninstall(ifp, p);
+		zebra_if_rd_route_install(ifp, p);
+	}
+
+	list_delete(&prefixes);
+}
+
+void zebra_if_route_direct_neigh_update(struct interface *ifp, struct ipaddr *ip,
+					bool is_add)
+{
+	struct zebra_if *zif = ifp ? ifp->info : NULL;
+	struct prefix p;
+	int family;
+
+	if (!zif || !ip || !zebra_if_rd_ipaddr_to_prefix(ip, &p))
+		return;
+
+	family = p.family;
+	if (family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&p.u.prefix6))
+		return;
+
+	if (!zebra_if_rd_enabled(zif, family))
+		return;
+
+	if (is_add) {
+		if (!if_is_operative(ifp))
+			return;
+
+		if (zebra_if_rd_host_is_known(zif, family, &p))
+			return;
+
+		zebra_if_rd_route_install(ifp, &p);
+		zebra_if_rd_host_mark(zif, family, &p);
+		return;
+	}
+
+	if (!zebra_if_rd_host_is_known(zif, family, &p))
+		return;
+
+	zebra_if_rd_route_uninstall(ifp, &p);
+	zebra_if_rd_host_unmark(zif, family, &p);
+}
+
+void zebra_if_route_direct_purge(struct interface *ifp, int family_mask)
+{
+	struct zebra_if *zif = ifp ? ifp->info : NULL;
+	struct list *prefixes;
+	struct listnode *node;
+	struct prefix *p;
+
+	if (!zif)
+		return;
+
+	prefixes = list_new();
+	prefixes->del = zebra_if_rd_prefix_del;
+
+	if (family_mask & ZEBRA_IF_RDE_FAMILY_IPV4)
+		zebra_if_rd_collect_prefixes(zif->arp_rd_hosts, prefixes);
+	if (family_mask & ZEBRA_IF_RDE_FAMILY_IPV6)
+		zebra_if_rd_collect_prefixes(zif->nd_rd_hosts, prefixes);
+
+	for (ALL_LIST_ELEMENTS_RO(prefixes, node, p)) {
+		zebra_if_rd_route_uninstall(ifp, p);
+		if (p->family == AF_INET)
+			zebra_if_rd_host_unmark(zif, AF_INET, p);
+		else if (p->family == AF_INET6)
+			zebra_if_rd_host_unmark(zif, AF_INET6, p);
+	}
+
+	list_delete(&prefixes);
+}
+
+void zebra_if_route_direct_replay(struct interface *ifp, int family)
+{
+	struct zebra_vrf *zvrf;
+
+	if (!ifp || (family != AF_INET && family != AF_INET6))
+		return;
+
+	zvrf = vrf_info_lookup(ifp->vrf->vrf_id);
+	if (!zvrf || !zvrf->zns)
+		return;
+
+	neigh_read_for_vlan(zvrf->zns, ifp);
+}
+
+static void zebra_if_route_direct_set(struct interface *ifp, int family,
+				      bool enable, uint8_t distance,
+				      route_tag_t tag)
+{
+	struct zebra_if *zif = ifp->info;
+	bool was_enable;
+	uint8_t old_distance;
+	route_tag_t old_tag;
+
+	if (!zif)
+		return;
+
+	if (family == AF_INET) {
+		was_enable = zif->arp_rd_enable;
+		old_distance = zif->arp_rd_distance;
+		old_tag = zif->arp_rd_tag;
+
+		zif->arp_rd_enable = enable;
+		zif->arp_rd_distance = distance;
+		zif->arp_rd_tag = tag;
+	} else {
+		was_enable = zif->nd_rd_enable;
+		old_distance = zif->nd_rd_distance;
+		old_tag = zif->nd_rd_tag;
+
+		zif->nd_rd_enable = enable;
+		zif->nd_rd_distance = distance;
+		zif->nd_rd_tag = tag;
+	}
+
+	if (!enable) {
+		zebra_if_route_direct_purge(
+			ifp, family == AF_INET ? ZEBRA_IF_RDE_FAMILY_IPV4
+					       : ZEBRA_IF_RDE_FAMILY_IPV6);
+		return;
+	}
+
+	if (!was_enable) {
+		zebra_if_route_direct_replay(ifp, family);
+		return;
+	}
+
+	if (old_distance != distance || old_tag != tag)
+		zebra_if_rd_reapply(ifp, family);
+}
+
 void if_nhg_dependents_add(struct interface *ifp, struct nhg_hash_entry *nhe)
 {
 	if (ifp->info) {
@@ -1035,6 +1375,11 @@ void if_up(struct interface *ifp, bool install_connected)
 	/* Install connected routes to the kernel. */
 	if (install_connected)
 		if_install_connected(ifp);
+
+	if (zif->arp_rd_enable)
+		zebra_if_route_direct_replay(ifp, AF_INET);
+	if (zif->nd_rd_enable)
+		zebra_if_route_direct_replay(ifp, AF_INET6);
 
 	/* Handle interface up for specific types for EVPN. Non-VxLAN interfaces
 	 * are checked to see if (remote) neighbor entries need to be installed
@@ -1106,6 +1451,7 @@ void if_down(struct interface *ifp)
 
 	/* Uninstall connected routes from the kernel. */
 	if_uninstall_connected(ifp);
+	zebra_if_route_direct_purge(ifp, ZEBRA_IF_RDE_FAMILY_BOTH);
 
 	if_nbr_ipv6ll_to_ipv4ll_neigh_del_all(ifp);
 
@@ -4526,6 +4872,86 @@ DEFUN (no_ipv6_address,
 				      NULL, NULL);
 }
 
+DEFUN (ip_arp_route_direct_advertise,
+       ip_arp_route_direct_advertise_cmd,
+       "ip arp route-direct advertise [preference (1-255)] [tag (1-4294967295)]",
+       "Interface IPv4 config commands\n"
+       "ARP module\n"
+       "ARP direct routes\n"
+       "Enable the ARP direct route advertisement function\n"
+       "Preference value\n"
+       "(1-255) Preference value\n"
+       "Set the route tag for the direct routes to be advertised\n"
+       "(1-4294967295) Tag value\n")
+{
+	int idx = 0;
+	uint8_t distance = 1;
+	route_tag_t tag = 0;
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+
+	if (argv_find(argv, argc, "preference", &idx))
+		distance = atoi(argv[idx + 1]->arg);
+	if (argv_find(argv, argc, "tag", &idx))
+		tag = strtoul(argv[idx + 1]->arg, NULL, 10);
+
+	zebra_if_route_direct_set(ifp, AF_INET, true, distance, tag);
+	return CMD_SUCCESS;
+}
+
+DEFUN (no_ip_arp_route_direct_advertise,
+       no_ip_arp_route_direct_advertise_cmd,
+       "no ip arp route-direct advertise",
+       NO_STR
+       "Interface IPv4 config commands\n"
+       "ARP module\n"
+       "ARP direct routes\n"
+       "Enable the ARP direct route advertisement function\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	zebra_if_route_direct_set(ifp, AF_INET, false, 1, 0);
+	return CMD_SUCCESS;
+}
+
+DEFUN (ipv6_nd_route_direct_advertise,
+       ipv6_nd_route_direct_advertise_cmd,
+       "ipv6 nd route-direct advertise [preference (1-255)] [tag (1-4294967295)]",
+       "Interface IPv6 config commands\n"
+       "Neighbor discovery\n"
+       "ND direct routes\n"
+       "Enable the ND direct route advertisement function\n"
+       "Preference value\n"
+       "(1-255) Preference value\n"
+       "Set the route tag for the direct routes to be advertised\n"
+       "(1-4294967295) Tag value\n")
+{
+	int idx = 0;
+	uint8_t distance = 1;
+	route_tag_t tag = 0;
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+
+	if (argv_find(argv, argc, "preference", &idx))
+		distance = atoi(argv[idx + 1]->arg);
+	if (argv_find(argv, argc, "tag", &idx))
+		tag = strtoul(argv[idx + 1]->arg, NULL, 10);
+
+	zebra_if_route_direct_set(ifp, AF_INET6, true, distance, tag);
+	return CMD_SUCCESS;
+}
+
+DEFUN (no_ipv6_nd_route_direct_advertise,
+       no_ipv6_nd_route_direct_advertise_cmd,
+       "no ipv6 nd route-direct advertise",
+       NO_STR
+       "Interface IPv6 config commands\n"
+       "Neighbor discovery\n"
+       "ND direct routes\n"
+       "Enable the ND direct route advertisement function\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	zebra_if_route_direct_set(ifp, AF_INET6, false, 1, 0);
+	return CMD_SUCCESS;
+}
+
 static int link_params_config_write(struct vty *vty, struct interface *ifp)
 {
 	int i;
@@ -4654,6 +5080,25 @@ static int if_config_write(struct vty *vty)
 							: "no ");
 				if (if_data->mpls == IF_ZEBRA_DATA_ON)
 					vty_out(vty, " mpls enable\n");
+				if (if_data->arp_rd_enable) {
+					vty_out(vty,
+						" ip arp route-direct advertise preference %u",
+						if_data->arp_rd_distance);
+					if (if_data->arp_rd_tag)
+						vty_out(vty, " tag %u",
+							if_data->arp_rd_tag);
+					vty_out(vty, "\n");
+				}
+
+				if (if_data->nd_rd_enable) {
+					vty_out(vty,
+						" ipv6 nd route-direct advertise preference %u",
+						if_data->nd_rd_distance);
+					if (if_data->nd_rd_tag)
+						vty_out(vty, " tag %u",
+							if_data->nd_rd_tag);
+					vty_out(vty, "\n");
+				}
 			}
 
 			hook_call(zebra_if_config_wr, vty, ifp);
@@ -4703,6 +5148,10 @@ void zebra_if_init(void)
 	install_element(INTERFACE_NODE, &no_ip_address_peer_cmd);
 	install_element(INTERFACE_NODE, &ipv6_address_cmd);
 	install_element(INTERFACE_NODE, &no_ipv6_address_cmd);
+	install_element(INTERFACE_NODE, &ip_arp_route_direct_advertise_cmd);
+	install_element(INTERFACE_NODE, &no_ip_arp_route_direct_advertise_cmd);
+	install_element(INTERFACE_NODE, &ipv6_nd_route_direct_advertise_cmd);
+	install_element(INTERFACE_NODE, &no_ipv6_nd_route_direct_advertise_cmd);
 #ifdef HAVE_NETLINK
 	install_element(INTERFACE_NODE, &ip_address_label_cmd);
 	install_element(INTERFACE_NODE, &no_ip_address_label_cmd);
